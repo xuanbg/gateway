@@ -96,7 +96,7 @@ public class LogFilter implements WebFilter, Ordered {
         }
 
         if (length > MAX_LOG_BODY_BYTES) {
-            log.setBodyLength((int) MAX_LOG_BODY_BYTES);
+            log.setBodyLength(MAX_LOG_BODY_BYTES);
             log.setBody("[body too large, skipped]");
         }
 
