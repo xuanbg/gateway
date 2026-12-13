@@ -8,7 +8,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.stereotype.Component;
@@ -19,7 +18,6 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -32,7 +30,9 @@ import java.util.stream.Collectors;
 @Component
 public class LogFilter implements WebFilter, Ordered {
     private final Logger logger = LoggerFactory.getLogger(this.getClass());
-    private final List<String> allowHeaders = Arrays.asList("Accept", "Accept-Encoding", "Authorization", "Content-Type", "Host", "fingerprint", "token", "key", "User-Agent");
+    private static final int MAX_LOG_BODY_BYTES = 1024 * 1024;
+    private final List<String> allowHeaders = List.of("Accept", "Accept-Encoding", "Authorization", "Content-Type", "Host", "fingerprint", "User-Agent");
+    private static final List<String> TRUSTED_HEADERS = List.of("loginInfo", "requestId", "fingerprint", "token", "key");
 
     /**
      * 请求信息日志过滤器
@@ -45,9 +45,10 @@ public class LogFilter implements WebFilter, Ordered {
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
         var request = exchange.getRequest();
         var headers = request.getHeaders();
-        var source = getIp(headers);
-        if (source == null || source.isEmpty()) {
-            source = request.getRemoteAddress().getAddress().getHostAddress();
+        var source = getIp(request);
+        var remote = request.getRemoteAddress();
+        if (Util.isEmpty(source) && remote != null && remote.getAddress() != null) {
+            source = remote.getAddress().getHostAddress();
         }
 
         var token = headers.getFirst("Authorization");
@@ -57,6 +58,7 @@ public class LogFilter implements WebFilter, Ordered {
         var fingerprint = Util.md5(source + userAgent + token);
 
         request = exchange.getRequest().mutate()
+                .headers(h -> TRUSTED_HEADERS.forEach(h::remove))
                 .header("requestId", requestId)
                 .header("fingerprint", fingerprint)
                 .build();
@@ -72,9 +74,10 @@ public class LogFilter implements WebFilter, Ordered {
         var method = request.getMethod();
         var log = new LogDto();
         log.setRequestId(requestId);
-        if (Util.isNotEmpty(token)) {
-            var appId = Json.toToken(token).getAppId();
-            log.setAppId(appId);
+
+        var tokenKey = Util.isNotEmpty(token) ? Json.toToken(token) : null;
+        if (tokenKey != null) {
+            log.setAppId(tokenKey.getAppId());
         }
 
         log.setSource(source);
@@ -88,8 +91,13 @@ public class LogFilter implements WebFilter, Ordered {
 
         // 如Body不为空,则将body内容加入日志
         var length = request.getHeaders().getContentLength();
-        if (length > 0) {
+        if (length > 0 && length <= MAX_LOG_BODY_BYTES) {
             return readBody(exchange, chain, log);
+        }
+
+        if (length > MAX_LOG_BODY_BYTES) {
+            log.setBodyLength((int) MAX_LOG_BODY_BYTES);
+            log.setBody("[body too large, skipped]");
         }
 
         logger.info(log.toString());
@@ -151,29 +159,22 @@ public class LogFilter implements WebFilter, Ordered {
     /**
      * 获取客户端IP
      *
-     * @param headers 请求头
+     * @param request 请求
      * @return 客户端IP
      */
-    private String getIp(HttpHeaders headers) {
-        if (headers.isEmpty()) {
-            return null;
+    private String getIp(ServerHttpRequest request) {
+        var address = request.getRemoteAddress();
+        var direct = address == null || address.getAddress() == null ? null : address.getAddress().getHostAddress();
+        if (Util.isNotEmpty(direct)) {
+            return direct;
         }
 
-        var ip = headers.getFirst("WL-Proxy-Client-IP");
-        if (Util.isNotEmpty(ip)) {
-            return ip;
+        var xff = request.getHeaders().getFirst("X-Forwarded-For");
+        if (Util.isNotEmpty(xff)) {
+            var parts = xff.split(",");
+            return parts[parts.length - 1].trim();
         }
 
-        ip = headers.getFirst("X-Forwarded-For");
-        if (Util.isNotEmpty(ip)) {
-            return ip;
-        }
-
-        ip = headers.getFirst("X-Real-IP");
-        if (Util.isNotEmpty(ip)) {
-            return ip;
-        }
-
-        return null;
+        return direct;
     }
 }

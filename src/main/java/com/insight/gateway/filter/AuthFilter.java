@@ -16,13 +16,10 @@ import com.insight.utils.redis.StringOps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
-import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.http.HttpHeaders;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.server.reactive.ServerHttpRequest;
-import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
@@ -32,7 +29,6 @@ import reactor.core.scheduler.Schedulers;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
@@ -44,13 +40,22 @@ import java.util.regex.Pattern;
 @Component
 public class AuthFilter implements WebFilter, Ordered {
     private static final Logger log = LoggerFactory.getLogger(AuthFilter.class);
-
-    /** 接口配置缓存刷新间隔（秒） */
+    private static final DefaultRedisScript<Long> TAKE_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then " +
+                    "  return redis.call('del', KEYS[1]) " +
+                    "else return 0 end", Long.class);
+    /**
+     * 接口配置缓存刷新间隔（秒）
+     */
     private static final long CONFIG_REFRESH_INTERVAL_SECONDS = 300;
-    /** 接口配置刷新失败后的重试间隔（秒） */
+    /**
+     * 接口配置刷新失败后的重试间隔（秒）
+     */
     private static final long CONFIG_REFRESH_RETRY_SECONDS = 10;
 
-    /** 路径变量匹配：32 位十六进制 ID 或 1~19 位数字 ID，要求完整路径段 */
+    /**
+     * 路径变量匹配：32 位十六进制 ID 或 1~19 位数字 ID，要求完整路径段
+     */
     private static final Pattern PATH_VAR_PATTERN =
             Pattern.compile("/([0-9a-fA-F]{32}|[0-9]{1,19})(?=/|$)");
 
@@ -68,10 +73,10 @@ public class AuthFilter implements WebFilter, Ordered {
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
-        String requestId = exchange.getRequest().getHeaders().getFirst("requestId");
+        var requestId = exchange.getRequest().getHeaders().getFirst("requestId");
 
         // 阻塞式 Redis / HttpClient 调用统一放到 boundedElastic，避免阻塞 Netty 事件循环
-        Mono<AuthResult> authMono = Mono.fromCallable(() -> doAuth(exchange))
+        var authMono = Mono.fromCallable(() -> doAuth(exchange))
                 .subscribeOn(Schedulers.boundedElastic())
                 .onErrorResume(e -> {
                     log.error("鉴权过滤器异常, requestId={}", requestId, e);
@@ -86,9 +91,9 @@ public class AuthFilter implements WebFilter, Ordered {
                 return writeError(exchange, result.reply(), result.requestId(), result.status());
             }
 
-            ServerWebExchange mutated = exchange;
+            var mutated = exchange;
             if (result.loginInfo() != null) {
-                ServerHttpRequest request = exchange.getRequest().mutate()
+                var request = exchange.getRequest().mutate()
                         .header("loginInfo", Json.toBase64(result.loginInfo()))
                         .build();
                 mutated = exchange.mutate().request(request).build();
@@ -105,15 +110,15 @@ public class AuthFilter implements WebFilter, Ordered {
      * 执行鉴权逻辑，所有请求级状态均为局部变量。
      */
     private AuthResult doAuth(ServerWebExchange exchange) {
-        ServerHttpRequest request = exchange.getRequest();
-        HttpHeaders headers = request.getHeaders();
-        String fingerprint = headers.getFirst("fingerprint");
-        String requestId = headers.getFirst("requestId");
-        HttpMethod method = request.getMethod();
-        String path = request.getPath().value();
-        String key = method + ":" + path;
+        var request = exchange.getRequest();
+        var headers = request.getHeaders();
+        var fingerprint = headers.getFirst("fingerprint");
+        var requestId = headers.getFirst("requestId");
+        var method = request.getMethod();
+        var path = request.getPath().value();
+        var key = method + ":" + path;
 
-        InterfaceDto config = getConfig(method, path);
+        var config = getConfig(method, path);
         if (config == null) {
             return AuthResult.fail(ReplyHelper.fail(requestId, "不存在的URL: " + key),
                     requestId, HttpStatus.NOT_FOUND);
@@ -121,8 +126,8 @@ public class AuthFilter implements WebFilter, Ordered {
 
         // 1. 接口限流
         if (Boolean.TRUE.equals(config.getLimit())) {
-            String limitKey = Util.md5((fingerprint == null ? "" : fingerprint) + "|" + key);
-            Reply limited = isGapLimited(config, limitKey, requestId);
+            var limitKey = Util.md5((fingerprint == null ? "" : fingerprint) + "|" + key);
+            var limited = isGapLimited(config, limitKey, requestId);
             if (limited != null) {
                 return AuthResult.fail(limited, requestId, HttpStatus.TOO_MANY_REQUESTS);
             }
@@ -132,19 +137,19 @@ public class AuthFilter implements WebFilter, Ordered {
             }
         }
 
-        boolean needVerify = Boolean.TRUE.equals(config.getVerify());
-        boolean needToken = Boolean.TRUE.equals(config.getNeedToken());
+        var needVerify = Boolean.TRUE.equals(config.getVerify());
+        var needToken = Boolean.TRUE.equals(config.getNeedToken());
         LoginInfo loginInfo = null;
 
         // 2. 需要鉴权或需要 SubmitToken 的场景，都必须先认证拿到当前用户
         if (needVerify || needToken) {
-            String token = headers.getFirst("Authorization");
+            var token = headers.getFirst("Authorization");
             if (Util.isEmpty(token)) {
                 return AuthResult.fail(ReplyHelper.invalidToken(requestId), requestId, HttpStatus.UNAUTHORIZED);
             }
 
-            Verify verify = new Verify(requestId, env, token, fingerprint);
-            Reply verifyReply = verify.compare(config.getAuthCode());
+            var verify = new Verify(requestId, env, token, fingerprint);
+            var verifyReply = verify.compare(config.getAuthCode());
             if (verifyReply == null || !Boolean.TRUE.equals(verifyReply.getSuccess())) {
                 return AuthResult.fail(
                         verifyReply != null ? verifyReply : ReplyHelper.invalidToken(requestId),
@@ -159,14 +164,11 @@ public class AuthFilter implements WebFilter, Ordered {
 
         // 3. SubmitToken 校验：放在认证之后，使用当前请求的 loginInfo
         if (needToken) {
-            String redisKey = "SubmitToken:" + Util.md5(loginInfo.getId() + ":" + key);
-            String submitToken = headers.getFirst("SubmitToken");
-            String id = StringOps.get(redisKey);
-            if (Util.isEmpty(id) || !id.equals(submitToken)) {
-                return AuthResult.fail(ReplyHelper.fail(requestId, "SubmitToken不存在"),
-                        requestId, HttpStatus.BAD_REQUEST);
+            var redisKey = "SubmitToken:" + Util.md5(loginInfo.getId() + ":" + key);
+            var submitToken = headers.getFirst("SubmitToken");
+            if (!takeIfEquals(redisKey, submitToken)) {
+                return AuthResult.fail(ReplyHelper.fail(requestId, "SubmitToken不存在"), requestId, HttpStatus.BAD_REQUEST);
             }
-            KeyOps.delete(redisKey);
         }
 
         // 4. 放行（公共接口 loginInfo 可能为 null，私有接口一定非空）
@@ -179,20 +181,20 @@ public class AuthFilter implements WebFilter, Ordered {
      * @return 被限流时返回 Reply，放行返回 null
      */
     private Reply isGapLimited(InterfaceDto config, String limitKey, String requestId) {
-        long gap = parseLong(config.getLimitGap());
+        var gap = parseLong(config.getLimitGap());
         if (gap <= 0) {
             return null;
         }
 
-        String key = "Surplus:" + limitKey;
-        String now = DateTime.formatCurrentTime();
+        var key = "Surplus:" + limitKey;
+        var now = DateTime.formatCurrentTime();
 
         // SET NX EX：原子占位，首次直接放行
         if (StringOps.setIfAbsent(key, now, (int) gap)) {
             return null;
         }
 
-        String value = StringOps.get(key);
+        var value = StringOps.get(key);
         if (Util.isEmpty(value)) {
             // 恰好过期，重新占位
             StringOps.setIfAbsent(key, now, (int) gap);
@@ -223,26 +225,16 @@ public class AuthFilter implements WebFilter, Ordered {
      * @return 被限流时返回 Reply，放行返回 null
      */
     private Reply isCycleLimited(InterfaceDto config, String limitKey, String requestId) {
-        long cycle = parseLong(config.getLimitCycle());
-        long max = parseLong(config.getLimitMax());
+        var cycle = parseLong(config.getLimitCycle());
+        var max = parseLong(config.getLimitMax());
         if (cycle <= 0 || max <= 0) {
             return null;
         }
 
-        String key = "Limit:" + limitKey;
-
         // INCR 原子自增，避免 hasKey/get/set 并发丢失更新
-        long count = StringOps.increment(key);
-        if (count == 1) {
-            // 仅在首次设置 TTL，后续自增不能重置过期时间
-            KeyOps.setExpire(key, cycle, TimeUnit.SECONDS);
-        }
-
-        // 使用 > 保证恰好 max 次放行（原逻辑为多放行一次）
-        if (count > max) {
-            return ReplyHelper.tooOften(requestId, config.getMessage());
-        }
-        return null;
+        var key = "Limit:" + limitKey;
+        long count = StringOps.increment(key, cycle);
+        return count > max ? ReplyHelper.tooOften(requestId, config.getMessage()) : null;
     }
 
     /**
@@ -250,14 +242,14 @@ public class AuthFilter implements WebFilter, Ordered {
      */
     private Mono<Void> writeError(ServerWebExchange exchange, Reply reply, String requestId, HttpStatus status) {
         reply.setOption(requestId);
-        byte[] data = Json.toJson(reply).getBytes(StandardCharsets.UTF_8);
+        var data = Json.toJson(reply).getBytes(StandardCharsets.UTF_8);
 
-        ServerHttpResponse response = exchange.getResponse();
+        var response = exchange.getResponse();
         response.setStatusCode(status);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
         response.getHeaders().setDate(System.currentTimeMillis());
 
-        DataBuffer buffer = response.bufferFactory().wrap(data);
+        var buffer = response.bufferFactory().wrap(data);
         return response.writeWith(Mono.just(buffer));
     }
 
@@ -265,10 +257,10 @@ public class AuthFilter implements WebFilter, Ordered {
      * 获取接口配置。缓存缺失时触发刷新，刷新失败短退避重试。
      */
     private InterfaceDto getConfig(HttpMethod method, String uri) {
-        String key = "Config:Interface";
-        String hash = Util.md5(method.name() + ":" + normalizeUrl(uri));
+        var key = "Config:Interface";
+        var hash = Util.md5(method.name() + ":" + normalizeUrl(uri));
 
-        InterfaceDto config = HashOps.get(key, hash, InterfaceDto.class);
+        var config = HashOps.get(key, hash, InterfaceDto.class);
         if (config != null) {
             return config;
         }
@@ -281,8 +273,8 @@ public class AuthFilter implements WebFilter, Ordered {
      * 刷新接口配置。使用 nextRefreshTime 控制刷新频率，失败后短退避重试。
      */
     private void refreshInterfaceCache() {
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime next = nextRefreshTime;
+        var now = LocalDateTime.now();
+        var next = nextRefreshTime;
         if (next != null && now.isBefore(next)) {
             return;
         }
@@ -294,7 +286,7 @@ public class AuthFilter implements WebFilter, Ordered {
                 return;
             }
 
-            String url = env.getValue("insight.loadInterface");
+            var url = env.getValue("insight.loadInterface");
             if (Util.isEmpty(url)) {
                 log.warn("未配置 insight.loadInterface，跳过接口配置刷新");
                 nextRefreshTime = now.plusSeconds(CONFIG_REFRESH_RETRY_SECONDS);
@@ -331,7 +323,6 @@ public class AuthFilter implements WebFilter, Ordered {
 
     @Override
     public int getOrder() {
-        // 注意：需确认与 CorsWebFilter 的顺序，避免 OPTIONS 预检被提前拦截
         return 1;
     }
 
@@ -353,5 +344,17 @@ public class AuthFilter implements WebFilter, Ordered {
         static AuthResult pass(String requestId, LoginInfo loginInfo, boolean logResult) {
             return new AuthResult(true, null, requestId, loginInfo, logResult, HttpStatus.OK);
         }
+    }
+
+    /**
+     * 值匹配时原子删除（用于一次性 token）
+     */
+    private static boolean takeIfEquals(String key, String value) {
+        if (value == null) {
+            return false;
+        }
+
+        var result = KeyOps.execute(TAKE_SCRIPT, key, value);
+        return result != null && result == 1L;
     }
 }

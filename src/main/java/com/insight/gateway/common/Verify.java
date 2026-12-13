@@ -68,6 +68,10 @@ public class Verify {
 
         // 如果Token失效或过期时间大于一半,则不更新过期时间和失效时间.
         if (basis.isHalfLife()) {
+            if (!basis.verify(secret)) {
+                return;
+            }
+
             var expire = TokenData.TIME_OUT + basis.getLife();
             basis.setExpiryTime(LocalDateTime.now().plusSeconds(expire));
             StringOps.set(tokenKey.getKey(), basis, expire);
